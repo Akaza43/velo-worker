@@ -1,16 +1,17 @@
 import os
+import math
 import uuid
 import base64
 import shutil
 import subprocess
 import tempfile
-from typing import Optional
+from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="VELO Clipper Worker", version="2.1")
+app = FastAPI(title="VELO Clipper Worker", version="3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -19,6 +20,43 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def detect_ytdlp_capabilities() -> Dict[str, Any]:
+    caps: Dict[str, Any] = {
+        "yt_dlp_version": "unknown",
+        "js_runtimes": [],
+        "supports_js_runtimes": False,
+        "supports_remote_components": False,
+    }
+    try:
+        v = subprocess.run(
+            ["yt-dlp", "--version"], capture_output=True, text=True, timeout=10
+        )
+        if v.returncode == 0:
+            caps["yt_dlp_version"] = v.stdout.strip()
+    except Exception:
+        pass
+
+    try:
+        h = subprocess.run(
+            ["yt-dlp", "--help"], capture_output=True, text=True, timeout=10
+        )
+        help_text = (h.stdout or "") + (h.stderr or "")
+        caps["supports_js_runtimes"] = "--js-runtimes" in help_text
+        caps["supports_remote_components"] = "--remote-components" in help_text
+    except Exception:
+        pass
+
+    if shutil.which("deno"):
+        caps["js_runtimes"].append("deno")
+    if shutil.which("node"):
+        caps["js_runtimes"].append("node")
+
+    return caps
+
+
+CAPS = detect_ytdlp_capabilities()
 
 
 class RenderRequest(BaseModel):
@@ -50,7 +88,7 @@ def prepare_cookies_file(work_dir: str) -> Optional[str]:
     if not raw:
         return None
 
-    # Dukung format Base64 jika cookies ditempel sebagai base64 di Railway Variables
+    # Dukung format Base64 jika cookies ditempel sebagai base64
     if "# Netscape" not in raw and "\t" not in raw:
         try:
             decoded = base64.b64decode(raw).decode("utf-8", errors="ignore")
@@ -59,13 +97,22 @@ def prepare_cookies_file(work_dir: str) -> Optional[str]:
         except Exception:
             pass
 
-    # Tangani baris baru yang tersimpan sebagai teks literal \n
+    # Tangani escape literal \n dan \t
     if "\\n" in raw and "\n" not in raw:
         raw = raw.replace("\\n", "\n")
+    if "\\t" in raw and "\t" not in raw:
+        raw = raw.replace("\\t", "\t")
 
-    cookies_path = os.path.join(work_dir, "cookies.txt")
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return None
+
+    if not raw.startswith("# Netscape HTTP Cookie File"):
+        raw = "# Netscape HTTP Cookie File\n" + raw
+
+    cookies_path = os.path.join(work_dir, "cookies_master.txt")
     with open(cookies_path, "w", encoding="utf-8") as f:
-        f.write(raw.strip() + "\n")
+        f.write(raw + "\n")
     return cookies_path
 
 
@@ -75,11 +122,67 @@ def find_downloaded_file(directory: str, prefix: str) -> Optional[str]:
             name.startswith(prefix)
             and not name.endswith(".part")
             and not name.endswith(".ytdl")
+            and not name.endswith(".tmp")
         ):
             full = os.path.join(directory, name)
-            if os.path.isfile(full) and os.path.getsize(full) > 0:
+            if os.path.isfile(full) and os.path.getsize(full) > 1024:
                 return full
     return None
+
+
+def has_audio_stream(filepath: str) -> bool:
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "a",
+                "-show_entries", "stream=index",
+                "-of", "csv=p=0",
+                filepath,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return bool(res.stdout.strip())
+    except Exception:
+        return True
+
+
+def run_cmd(cmd: List[str], timeout_sec: int = 120) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout_sec
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=124,
+            stdout="",
+            stderr=f"Timeout setelah {timeout_sec} detik.",
+        )
+
+
+def is_client_or_access_error(err_lower: str) -> bool:
+    skip_markers = (
+        "sign in to confirm",
+        "not a bot",
+        "--cookies",
+        "requested format is not available",
+        "only images are available",
+        "sabr",
+        "http error 403",
+        "forbidden",
+        "po token",
+        "gvs po token",
+        "player response",
+        "unable to extract",
+        "video unavailable",
+        "private video",
+        "members-only",
+    )
+    return any(m in err_lower for m in skip_markers)
 
 
 def download_section(
@@ -89,34 +192,51 @@ def download_section(
     out_path: str,
     max_height: int = 1080,
 ):
+    clean_url = url.strip()
     work_dir = os.path.dirname(out_path)
-    cookies_path = prepare_cookies_file(work_dir)
-    section = f"*{sec_to_hms(start)}-{sec_to_hms(end)}"
+    master_cookies = prepare_cookies_file(work_dir)
+
+    start_sec = max(0, int(math.floor(start)))
+    end_sec = max(start_sec + 1, int(math.ceil(end)))
+    section = f"*{sec_to_hms(start_sec)}-{sec_to_hms(end_sec)}"
     duration = max(1.0, end - start)
 
+    # Format longgar agar tidak gagal pada codec WebM/VP9/AV1 atau resolusi non-standar
     fmt_primary = (
         f"bv*[ext=mp4][height<={max_height}]+ba[ext=m4a]/"
-        f"best[ext=mp4][height<={max_height}]/"
         f"bv*[height<={max_height}]+ba/"
-        f"best[height<={max_height}]/best"
+        f"b[ext=mp4][height<={max_height}]/"
+        f"b[height<={max_height}]/bv*+ba/b"
     )
     fmt_fallback = (
-        "best[ext=mp4][height<=720]/"
-        "bv*[ext=mp4][height<=720]+ba[ext=m4a]/"
-        "best[height<=720]/best"
+        "b[ext=mp4][height<=720]/"
+        "bv*[height<=720]+ba/"
+        "b[height<=720]/bv*+ba/b"
     )
 
-    # Susun urutan penyamaran klien YouTube
-    strategies = []
-    if cookies_path:
-        strategies.append({"client": "web,tv", "use_cookies": True})
-        strategies.append({"client": "mweb,web_safari", "use_cookies": True})
-    strategies.append({"client": "android,tv_embedded,web", "use_cookies": False})
-    strategies.append({"client": "ios,web", "use_cookies": False})
+    # 10 jalur penyamaran klien: prioritas dengan cookies + jalur anti-SABR tanpa cookies
+    strategies: List[Dict[str, Any]] = []
+    if master_cookies:
+        strategies.extend([
+            {"name": "default+cookies", "client": None, "use_cookies": True},
+            {"name": "tv+cookies", "client": "tv", "use_cookies": True},
+            {"name": "web_safari+cookies", "client": "web_safari", "use_cookies": True},
+            {"name": "mweb+cookies", "client": "mweb", "use_cookies": True},
+            {"name": "web_creator+cookies", "client": "web_creator", "use_cookies": True},
+        ])
+    strategies.extend([
+        {"name": "android_vr", "client": "android_vr", "use_cookies": False},
+        {"name": "tv_embedded", "client": "tv_embedded", "use_cookies": False},
+        {"name": "ios", "client": "ios", "use_cookies": False},
+        {"name": "android", "client": "android", "use_cookies": False},
+        {"name": "web_safari", "client": "web_safari", "use_cookies": False},
+    ])
 
     last_error = ""
+    tried_names: List[str] = []
 
     for idx, strat in enumerate(strategies):
+        tried_names.append(strat["name"])
         attempt_dir = os.path.join(work_dir, f"try_{idx}")
         os.makedirs(attempt_dir, exist_ok=True)
 
@@ -126,51 +246,81 @@ def download_section(
             "--force-ipv4",
             "--geo-bypass",
             "--no-check-certificates",
-            "--retries", "3",
-            "--fragment-retries", "3",
-            "--extractor-args", f"youtube:player_client={strat['client']}",
+            "--retries", "2",
+            "--fragment-retries", "2",
+            "--socket-timeout", "20",
         ]
-        if strat["use_cookies"] and cookies_path:
-            base_args += ["--cookies", cookies_path]
 
-        # Tahap A: Tarik potongan langsung (cepat & hemat kuota)
-        sec_template = os.path.join(attempt_dir, "sec.%(ext)s")
-        cmd_sec = base_args + [
+        if CAPS["supports_js_runtimes"]:
+            if "deno" in CAPS["js_runtimes"]:
+                base_args += ["--js-runtimes", "deno"]
+            elif "node" in CAPS["js_runtimes"]:
+                base_args += ["--js-runtimes", "node"]
+
+        if CAPS["supports_remote_components"]:
+            base_args += ["--remote-components", "ejs:github"]
+
+        if strat["client"]:
+            base_args += ["--extractor-args", f"youtube:player_client={strat['client']}"]
+
+        if strat["use_cookies"] and master_cookies:
+            local_cookie = os.path.join(attempt_dir, "cookies.txt")
+            shutil.copyfile(master_cookies, local_cookie)
+            base_args += ["--cookies", local_cookie]
+
+        # Lapis 1: Potong langsung presisi (cepat & hemat kuota)
+        sec_template = os.path.join(attempt_dir, "sec1.%(ext)s")
+        cmd_sec1 = base_args + [
             "-f", fmt_primary,
             "--merge-output-format", "mp4",
             "--download-sections", section,
             "--force-keyframes-at-cuts",
             "-o", sec_template,
-            url,
+            clean_url,
         ]
-        res_sec = subprocess.run(cmd_sec, capture_output=True, text=True)
-        sec_file = find_downloaded_file(attempt_dir, "sec.")
-        if res_sec.returncode == 0 and sec_file:
-            shutil.move(sec_file, out_path)
+        res1 = run_cmd(cmd_sec1, timeout_sec=110)
+        f1 = find_downloaded_file(attempt_dir, "sec1.")
+        if res1.returncode == 0 and f1:
+            shutil.move(f1, out_path)
             return
 
-        err_text = (res_sec.stderr or res_sec.stdout or "").strip()
-        last_error = err_text[-400:]
+        err1 = (res1.stderr or res1.stdout or "").strip()
+        last_error = f"[{strat['name']}] {err1[-350:]}"
 
-        # Jika murni ditolak bot/cookies, langsung coba strategi klien berikutnya
-        lower_err = err_text.lower()
-        is_bot_block = (
-            "sign in to confirm" in lower_err
-            or "--cookies" in lower_err
-            or "not a bot" in lower_err
-        )
-        if is_bot_block:
+        # Jika murni ditolak klien/SABR/bot, langsung pindah ke klien berikutnya
+        if is_client_or_access_error(err1.lower()):
             continue
 
-        # Tahap B: Cadangan jika kena ffmpeg exit 234 -> unduh dulu lalu potong lokal
+        # Lapis 2: Potong langsung tanpa force-keyframes (tahan error ffmpeg exit 234)
+        sec2_template = os.path.join(attempt_dir, "sec2.%(ext)s")
+        cmd_sec2 = base_args + [
+            "-f", fmt_primary,
+            "--merge-output-format", "mp4",
+            "--download-sections", section,
+            "-o", sec2_template,
+            clean_url,
+        ]
+        res2 = run_cmd(cmd_sec2, timeout_sec=110)
+        f2 = find_downloaded_file(attempt_dir, "sec2.")
+        if res2.returncode == 0 and f2:
+            shutil.move(f2, out_path)
+            return
+
+        err2 = (res2.stderr or res2.stdout or "").strip()
+        last_error = f"[{strat['name']}] {err2[-350:]}"
+        if is_client_or_access_error(err2.lower()):
+            continue
+
+        # Lapis 3: Cadangan unduh penuh (maks 350MB) lalu potong lokal dengan FFmpeg
         full_template = os.path.join(attempt_dir, "full.%(ext)s")
         cmd_full = base_args + [
             "-f", fmt_fallback,
+            "--max-filesize", "350M",
             "--merge-output-format", "mp4",
             "-o", full_template,
-            url,
+            clean_url,
         ]
-        res_full = subprocess.run(cmd_full, capture_output=True, text=True)
+        res_full = run_cmd(cmd_full, timeout_sec=150)
         full_file = find_downloaded_file(attempt_dir, "full.")
         if res_full.returncode == 0 and full_file:
             cut_cmd = [
@@ -187,20 +337,29 @@ def download_section(
                 "-threads", "2",
                 out_path,
             ]
-            res_cut = subprocess.run(cut_cmd, capture_output=True, text=True)
+            res_cut = run_cmd(cut_cmd, timeout_sec=120)
             if res_cut.returncode == 0 and os.path.exists(out_path):
                 return
-            last_error = (res_cut.stderr or "")[-400:]
+            last_error = f"[{strat['name']}:ffmpeg] {(res_cut.stderr or '')[-300:]}"
         else:
-            last_error = (res_full.stderr or res_full.stdout or "")[-400:]
+            err3 = (res_full.stderr or res_full.stdout or "").strip()
+            last_error = f"[{strat['name']}:full] {err3[-300:]}"
 
     hint = ""
-    if not cookies_path and ("cookie" in last_error.lower() or "bot" in last_error.lower()):
+    low = last_error.lower()
+    if "private video" in low or "members-only" in low:
+        hint = " | Video bersifat privat atau khusus member."
+    elif not master_cookies and ("cookie" in low or "bot" in low or "sign in" in low):
         hint = " | Solusi: tambahkan variabel YOUTUBE_COOKIES di Railway Variables."
+    elif master_cookies and ("cookie" in low or "bot" in low or "sign in" in low):
+        hint = " | Cookies mungkin kedaluwarsa — perbarui YOUTUBE_COOKIES dari Mode Samaran."
 
     raise HTTPException(
         status_code=500,
-        detail=f"Gagal menarik potongan YouTube: {last_error}{hint}",
+        detail=(
+            f"Gagal menarik potongan YouTube setelah {len(tried_names)} jalur "
+            f"({', '.join(tried_names)}): {last_error}{hint}"
+        ),
     )
 
 
@@ -209,8 +368,10 @@ def download_section(
 def health():
     return {
         "status": "online",
-        "engine": "VELO Clipper Worker v2.1",
+        "engine": "VELO Clipper Worker v3.0",
         "cookies_loaded": bool(os.environ.get("YOUTUBE_COOKIES", "").strip()),
+        "yt_dlp_version": CAPS["yt_dlp_version"],
+        "js_runtimes": CAPS["js_runtimes"],
     }
 
 
@@ -245,7 +406,9 @@ def get_clip_source(
 @app.post("/api/render")
 def render_clip(req: RenderRequest, background_tasks: BackgroundTasks):
     if req.endTime <= req.startTime:
-        raise HTTPException(status_code=400, detail="endTime harus lebih besar dari startTime.")
+        raise HTTPException(
+            status_code=400, detail="endTime harus lebih besar dari startTime."
+        )
 
     work_dir = tempfile.mkdtemp(prefix="velo_ren_")
     raw_mp4 = os.path.join(work_dir, "raw.mp4")
@@ -253,6 +416,7 @@ def render_clip(req: RenderRequest, background_tasks: BackgroundTasks):
 
     try:
         is_720 = "720" in req.quality
+        # Batasi maksimal 1080p agar aman di RAM 512MB Railway (termasuk jika user memilih 2K/4K)
         download_section(
             req.url,
             req.startTime,
@@ -269,7 +433,7 @@ def render_clip(req: RenderRequest, background_tasks: BackgroundTasks):
         }
         w, h = dims.get(req.ratio, (1080, 1920))
 
-        speed = max(1.0, min(req.speed, 1.5))
+        speed = max(0.5, min(req.speed, 2.0))
         pts_expr = f"setpts=PTS/{speed:.3f}"
         mirror_expr = ",hflip" if req.mirror else ""
 
@@ -277,8 +441,9 @@ def render_clip(req: RenderRequest, background_tasks: BackgroundTasks):
             vf = (
                 f"[0:v]split=2[bg][fg];"
                 f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,"
-                f"crop={w}:{h},boxblur=20:5,eq=brightness=-0.18[bgb];"
-                f"[fg]scale={w}:-2:force_original_aspect_ratio=decrease{mirror_expr}[fgc];"
+                f"crop={w}:{h},setsar=1,boxblur=20:5,eq=brightness=-0.18[bgb];"
+                f"[fg]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                f"pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1{mirror_expr}[fgc];"
                 f"[bgb][fgc]overlay=(W-w)/2:(H-h)/2,{pts_expr}[vout]"
             )
             map_video = "[vout]"
@@ -287,34 +452,41 @@ def render_clip(req: RenderRequest, background_tasks: BackgroundTasks):
             crop_x = f"(iw-{w})*(0.5+{pan_factor:.3f})"
             vf = (
                 f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
-                f"crop={w}:{h}:{crop_x}:(ih-{h})/2{mirror_expr},{pts_expr}[vout]"
+                f"crop={w}:{h}:{crop_x}:(ih-{h})/2,setsar=1{mirror_expr},{pts_expr}[vout]"
             )
             map_video = "[vout]"
 
-        af = f"atempo={speed:.3f}"
+        audio_present = has_audio_stream(raw_mp4)
 
         ff_cmd = [
             "ffmpeg", "-y",
             "-i", raw_mp4,
             "-filter_complex", vf,
             "-map", map_video,
-            "-map", "0:a?",
-            "-af", af,
+        ]
+        if audio_present:
+            ff_cmd += ["-map", "0:a:0?"]
+            if abs(speed - 1.0) > 0.001:
+                ff_cmd += ["-af", f"atempo={speed:.3f}"]
+            ff_cmd += ["-c:a", "aac", "-b:a", "192k"]
+        else:
+            ff_cmd += ["-an"]
+
+        ff_cmd += [
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "21",
             "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
             "-threads", "2",
             "-movflags", "+faststart",
             final_mp4,
         ]
-        res = subprocess.run(ff_cmd, capture_output=True, text=True)
+
+        res = run_cmd(ff_cmd, timeout_sec=180)
         if res.returncode != 0 or not os.path.exists(final_mp4):
             raise HTTPException(
                 status_code=500,
-                detail=f"Gagal render FFmpeg: {res.stderr[-300:]}",
+                detail=f"Gagal render FFmpeg: {(res.stderr or '')[-350:]}",
             )
     except Exception:
         cleanup_dir(work_dir)
